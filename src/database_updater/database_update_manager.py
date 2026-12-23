@@ -47,7 +47,7 @@ from src.database_updater.prior_states import (
     determine_prior_states_needed,
     load_prior_states,
 )
-from src.database_updater.schedule import update_schedule
+from src.database_updater.schedule import resolve_stale_game_status, update_schedule
 from src.logging_config import setup_logging
 from src.predictions.features import create_feature_sets, save_feature_sets
 from src.predictions.prediction_manager import make_pre_game_predictions
@@ -62,6 +62,11 @@ BLOCKING_STALE_DAYS = 3
 # final, before the NBA's post-game stat corrections. The 10am run is >8h after
 # the previous night's latest tips.
 SETTLE_HOURS = 8
+
+# Season types whose PBP + GameStates are collected. 'NBA Cup Final' is display
+# only (score, players, play-by-play in the games list/modal): it has no
+# boxscores and must never feed features, priors, training or the dashboard.
+DISPLAY_SEASON_TYPES = "('Regular Season', 'Post Season', 'NBA Cup Final')"
 
 
 def _validate_pbp(game_ids, db_path=DB_PATH, suppress_no_final_state=False):
@@ -170,6 +175,8 @@ def update_database(
     # (later steps work from what is already in the DB), then the failure is raised.
     steps = [
         ("schedule", lambda: update_schedule(season)),
+        # Games whose day was missed stay status=1; resolve before collection stages
+        ("stale_status", lambda: resolve_stale_game_status(season, db_path)),
         ("players", lambda: update_players(db_path)),
         # Phase5 inputs: current-season head coaches, missing player attributes
         ("coaches", lambda: update_coaches(season, db_path)),
@@ -560,10 +567,10 @@ def get_games_needing_pbp_update(season, db_path):
     with get_db(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT game_id FROM Games
             WHERE season = ?
-            AND season_type IN ('Regular Season', 'Post Season')
+            AND season_type IN {DISPLAY_SEASON_TYPES}
             AND (
                 -- In-progress games (refetch every 5 minutes)
                 (status = 2
@@ -1162,11 +1169,11 @@ def get_games_needing_game_state_update(season, db_path=DB_PATH):
     with get_db(db_path) as db_connection:
         cursor = db_connection.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT game_id 
             FROM Games 
             WHERE season = ?
-              AND season_type IN ('Regular Season', 'Post Season') 
+              AND season_type IN {DISPLAY_SEASON_TYPES}
               AND status IN (2, 3)  -- In Progress or Final
               AND EXISTS (SELECT 1 FROM PbP_Logs WHERE PbP_Logs.game_id = Games.game_id)
               AND (
